@@ -1,0 +1,90 @@
+name: Nightly Restore Detox (run only)
+
+# Runs the @restore_detox suite from zoniadev/automation-testing-framework
+# without publishing anything: no AWS/S3 upload, no Allure report, no commit
+# status, no emails. Pass/fail comes from behave's exit code.
+#
+# Requires the FRAMEWORK_REPO_TOKEN secret: a fine-grained PAT (or GitHub App
+# token) with Contents: read on zoniadev/automation-testing-framework.
+#
+# This repo is public, so these logs are visible to anyone. Don't add steps
+# that print secrets or upload test results as artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA of automation-testing-framework to run
+        required: false
+        default: master
+      environment:
+        description: Target environment (behave -D env=)
+        required: false
+        default: staging
+        type: choice
+        options:
+          - staging
+          - prod
+      tags:
+        description: Behave tags to run
+        required: false
+        default: '@restore_detox'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-restore-detox
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DEVICE: desktop
+      BROWSER: chromium
+      ENVIRONMENT: ${{ inputs.environment || 'staging' }}
+      TAGS: ${{ inputs.tags || '@restore_detox' }}
+    steps:
+      - name: Check out automation-testing-framework
+        uses: actions/checkout@v4
+        with:
+          repository: zoniadev/automation-testing-framework
+          ref: ${{ inputs.ref || 'master' }}
+          token: ${{ secrets.FRAMEWORK_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAGS=$(echo "$TAGS" | tr ' ' ',' | sed 's/,\{2,\}/,/g; s/^,//; s/,$//')
+          echo "Running tags: $TAGS, device: $DEVICE, env: $ENVIRONMENT, browser: $BROWSER"
+          behave --tags "$TAGS" \
+            -D headless=True \
+            -D device="$DEVICE" \
+            -D browser="$BROWSER" \
+            -D env="$ENVIRONMENT"
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Restore Detox run"
+            echo "- Framework ref: \`${{ inputs.ref || 'master' }}\`"
+            echo "- Env: \`$ENVIRONMENT\` · Tags: \`$TAGS\`"
+            echo "- Result: **${{ job.status }}**"
+          } >> "$GITHUB_STEP_SUMMARY"
