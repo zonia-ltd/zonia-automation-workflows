@@ -1,0 +1,267 @@
+name: Device Test Runner
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Branch, tag or SHA of zonia-ltd/automation-testing-framework to run
+        required: false
+        type: string
+        default: master
+      device:
+        required: true
+        type: string
+      tags:
+        required: false
+        type: string
+        default: ''
+      browser:
+        required: false
+        type: string
+        default: 'chromium'
+      environment:
+        required: false
+        type: string
+        default: 'staging'
+      report_scope:
+        required: false
+        type: string
+        default: ''
+      report_name:
+        required: false
+        type: string
+        default: ''
+    secrets:
+      FRAMEWORK_REPO_TOKEN:
+        required: true
+      SMTP_USER_NASKO:
+        required: true
+      SMTP_PASS_NASKO:
+        required: true
+      SMTP_HOST_NASKO:
+        required: true
+      SMTP_PORT_NASKO:
+        required: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # required for AWS login via OIDC
+      contents: read
+    env:
+      DEVICE: ${{ inputs.device }}
+      REPORT_SCOPE: ${{ inputs.report_scope != '' && inputs.report_scope || inputs.device }}
+      REPORT_NAME: ${{ inputs.report_name != '' && inputs.report_name || (inputs.report_scope != '' && inputs.report_scope || inputs.device) }}
+      REPORT_BASE_URL: https://reports.zonia-stg.com
+      REPORTS_BUCKET: s3://zonia-staging-allure-reports
+    steps:
+      # The test code, scripts and environment.properties stay in the private repo.
+      # This repo is public, so these logs are visible to anyone: never print secrets
+      # and never upload test results as artifacts.
+      - name: Check out automation-testing-framework
+        uses: actions/checkout@v4
+        with:
+          repository: zonia-ltd/automation-testing-framework
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.FRAMEWORK_REPO_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          npm install -g allure-commandline --save-dev
+          npm install nodemailer --save-dev
+
+      - name: Install missing libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwoff1 \
+            libevent-2.1-7 \
+            libopus0 \
+            libgstreamer-plugins-base1.0-0 \
+            libgstreamer1.0-0 \
+            libharfbuzz-icu0 \
+            libhyphen0 \
+            libmanette-0.2-0 \
+            libflite1 \
+            libgles2
+
+      - name: Install Google Chrome (if specified)
+        if: inputs.browser == 'chrome'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
+          playwright install # Install Playwright dependencies including ffmpeg
+
+      - name: Install Chromium browser for Playwright
+        if: inputs.browser != 'chrome'
+        run: |
+          playwright install chromium
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          DEVICE="${{ inputs.device }}"
+          TAGS_INPUT="${{ inputs.tags }}"
+          BROWSER="${{ inputs.browser }}"
+          ENVIRONMENT="${{ inputs.environment }}"
+          mkdir -p "allure-results/$REPORT_SCOPE"
+          if [ -n "$TAGS_INPUT" ]; then
+            TAGS_INPUT=$(echo "$TAGS_INPUT" | tr ' ' ',' | sed 's/,\{2,\}/,/g' | sed 's/^,//;s/,$//')
+            TAGS="--tags $TAGS_INPUT"
+          else
+            TAGS=""
+          fi
+          echo "Running tests with tags: ${TAGS:-<none>}, device: $DEVICE on env: $ENVIRONMENT with browser: $BROWSER"
+          behave $TAGS -D headless=True -D device=$DEVICE -D browser=$BROWSER -D env=$ENVIRONMENT -f allure_behave.formatter:AllureFormatter -o "allure-results/$REPORT_SCOPE" | tee test-summary.txt
+        shell: bash
+
+      - name: Copy environment properties
+        if: always()
+        run: |
+          set -euo pipefail
+          RESULTS_DIR="allure-results/$REPORT_SCOPE"
+          if [ -f "allure-results/environment.properties" ]; then
+            cp "allure-results/environment.properties" "$RESULTS_DIR/environment.properties"
+          fi
+        shell: bash
+
+      - name: Log in to AWS
+        if: always()
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::019442939700:role/zonia-staging-github
+          aws-region: us-west-2
+
+      # Old reports are deleted automatically by S3 after 60 days, so only the
+      # files needed for this run are downloaded: this report's trend history
+      # and run counter, plus every report's summary for the portal page.
+      - name: Load test report history
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "allure-history/$REPORT_SCOPE/$REPORT_NAME"
+          aws s3 sync "$REPORTS_BUCKET/" allure-history/ --only-show-errors \
+            --exclude "*" \
+            --include "*/latest/widgets/summary.json" \
+            --include "$REPORT_SCOPE/$REPORT_NAME/latest/history/*" \
+            --include "$REPORT_SCOPE/$REPORT_NAME/.sequence"
+        shell: bash
+
+      - name: Determine report sequence
+        if: always()
+        run: |
+          set -euo pipefail
+            REPORT_SCOPE="${REPORT_SCOPE}"
+            REPORT_NAME="${REPORT_NAME}"
+            HISTORY_ROOT="allure-history/$REPORT_SCOPE/$REPORT_NAME"
+            SEQUENCE_FILE="$HISTORY_ROOT/.sequence"
+
+            mkdir -p "$HISTORY_ROOT"
+
+            LAST_SEQUENCE=0
+            if [ -f "$SEQUENCE_FILE" ]; then
+              VALUE=$(head -n 1 "$SEQUENCE_FILE" | tr -dc '0-9')
+              if [ -n "$VALUE" ]; then
+                LAST_SEQUENCE="$VALUE"
+              fi
+            fi
+
+            NEXT_SEQUENCE=$((LAST_SEQUENCE + 1))
+            while [ -d "$HISTORY_ROOT/$NEXT_SEQUENCE" ]; do
+              NEXT_SEQUENCE=$((NEXT_SEQUENCE + 1))
+            done
+
+            printf "%s\n" "$NEXT_SEQUENCE" > "$SEQUENCE_FILE"
+            echo "REPORT_SEQUENCE=$NEXT_SEQUENCE" >> "$GITHUB_ENV"
+            echo "Using report sequence $NEXT_SEQUENCE for scope $REPORT_SCOPE and name $REPORT_NAME."
+        shell: bash
+
+      - name: Generate Allure report
+        if: always()
+        run: |
+          set -euo pipefail
+          DEVICE="${{ inputs.device }}"
+            REPORT_SEQUENCE="${REPORT_SEQUENCE:?REPORT_SEQUENCE not set}"
+            REPORT_NAME="${{ env.REPORT_NAME }}"
+            RESULTS_DIR="allure-results/$REPORT_SCOPE"
+            HISTORY_SNAPSHOT="allure-history/$REPORT_SCOPE/$REPORT_NAME/latest/history"
+
+            if [ ! -d "$RESULTS_DIR" ] || [ -z "$(ls -A "$RESULTS_DIR" 2>/dev/null)" ]; then
+              echo "No allure results found for $DEVICE. Skipping report generation."
+              exit 0
+            fi
+
+            if [ -d "$HISTORY_SNAPSHOT" ]; then
+              mkdir -p "$RESULTS_DIR/history"
+              rsync -a --delete "$HISTORY_SNAPSHOT/" "$RESULTS_DIR/history/"
+            fi
+
+            OUTPUT_DIR="allure-history/$REPORT_SCOPE/$REPORT_NAME/$REPORT_SEQUENCE"
+            allure generate "$RESULTS_DIR" --clean -o "$OUTPUT_DIR"
+            rm -rf "allure-history/$REPORT_SCOPE/$REPORT_NAME/latest"
+            cp -R "$OUTPUT_DIR" "allure-history/$REPORT_SCOPE/$REPORT_NAME/latest"
+        shell: bash
+
+      - name: Create redirect files
+        if: always()
+        run: |
+          set -euo pipefail
+          REPORT_SCOPE="${{ env.REPORT_SCOPE }}"
+          REPORT_NAME="${{ env.REPORT_NAME }}"
+          REPORT_SEQUENCE="${{ env.REPORT_SEQUENCE }}"
+          REPORT_NAME_REDIRECT_FILE="allure-history/$REPORT_SCOPE/$REPORT_NAME/index.html"
+          echo "<!DOCTYPE html><html><head><meta http-equiv=\"refresh\" content=\"0; url=./$REPORT_SEQUENCE/\"></head><body><p>Redirecting to the <a href=\"./$REPORT_SEQUENCE/\">latest report for $REPORT_NAME</a>.</p></body></html>" > "$REPORT_NAME_REDIRECT_FILE"
+          REPORT_SCOPE_REDIRECT_FILE="allure-history/$REPORT_SCOPE/index.html"
+          echo "<!DOCTYPE html><html><head><meta http-equiv=\"refresh\" content=\"0; url=./$REPORT_NAME/$REPORT_SEQUENCE/\"></head><body><p>Redirecting to the <a href=\"./$REPORT_NAME/$REPORT_SEQUENCE/\">latest report for the $REPORT_SCOPE scope</a>.</p></body></html>" > "$REPORT_SCOPE_REDIRECT_FILE"
+        shell: bash
+
+      - name: Generate portal page
+        if: always()
+        run: |
+          node .github/scripts/generate-portal.js
+        shell: bash
+
+      # Other reports' latest/ folders were only downloaded for the portal, so they
+      # are excluded; this report's latest/ is replaced in full (--delete).
+      - name: Publish test report
+        if: always()
+        run: |
+          set -euo pipefail
+          aws s3 sync allure-history/ "$REPORTS_BUCKET/" --only-show-errors --exclude "*/latest/*"
+          LATEST="$REPORT_SCOPE/$REPORT_NAME/latest"
+          if [ -d "allure-history/$REPORT_SCOPE/$REPORT_NAME/${REPORT_SEQUENCE:-none}" ]; then
+            aws s3 sync "allure-history/$LATEST/" "$REPORTS_BUCKET/$LATEST/" --only-show-errors --delete
+          fi
+        shell: bash
+
+      - name: Send failure email
+        if: always()
+        run: |
+          echo "Starting email script..."
+          node .github/scripts/send-email.js
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER_NASKO }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS_NASKO }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST_NASKO }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT_NASKO }}
+          TARGET_URL: ${{ env.REPORT_BASE_URL }}/${{ env.REPORT_SCOPE }}/${{ env.REPORT_NAME }}/${{ env.REPORT_SEQUENCE }}
+
+      - name: Send cleanup failure email
+        if: always()
+        run: |
+          echo "Starting cleanup failure email script..."
+          node .github/scripts/send-cleanup-failure-email.js
+        env:
+          SMTP_USER: ${{ secrets.SMTP_USER_NASKO }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS_NASKO }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST_NASKO }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT_NASKO }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
