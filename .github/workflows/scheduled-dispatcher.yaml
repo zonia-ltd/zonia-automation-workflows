@@ -1,0 +1,51 @@
+name: Scheduled Dispatcher
+
+# Started every hour by AWS via the GitHub API.
+# Starts the workflows listed below for the current hour (Bulgarian time).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          day=$(TZ=Europe/Sofia date +%a)
+          hour=$(TZ=Europe/Sofia date +%H)
+          echo "Now: $day $hour"
+          failed=0
+          while read -r days at workflow; do
+            [[ -z "$days" || "$days" == \#* ]] && continue
+            [ "$at" = "$hour" ] || continue
+            [ "$days" = "daily" ] || [[ ",$days," == *",$day,"* ]] || continue
+            gh workflow run "$workflow" --ref main && echo "Started $workflow" || failed=1
+          done <<'SCHEDULE'
+          # days      hour  workflow
+          daily       19    01-nightly-restore-detox.yaml
+          daily       20    02-nightly-restore-gut.yaml
+          daily       21    03-nightly-restore-sleep.yaml
+          daily       22    04-nightly-restore-vision.yaml
+          daily       23    05-nightly-ad-evergreen.yaml
+          daily       00    06-nightly-bb-evergreen.yaml
+          daily       01    07-nightly-cr-evergreen.yaml
+          daily       03    09-nightly-is-evergreen.yaml
+          daily       04    10-nightly-km-evergreen.yaml
+          daily       05    11-nightly-lg-evergreen.yaml
+          daily       06    12-nightly-tf-evergreen.yaml
+          daily       07    13-nightly-current_live_series.yaml
+          Sat         04    weekend-video-playback.yaml
+          Sat         09    weekend-saturday-iphone.yaml
+          Sat         11    weekend-saturday-iphone_landscape.yaml
+          Sat         13    weekend-saturday-android.yaml
+          Sun         09    weekend-sunday-android_landscape.yaml
+          Sun         11    weekend-sunday-ipad.yaml
+          Sun         13    weekend-sunday-ipad_landscape.yaml
+          SCHEDULE
+          exit $failed
