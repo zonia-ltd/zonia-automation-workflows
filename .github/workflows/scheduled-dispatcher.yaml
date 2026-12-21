@@ -1,0 +1,46 @@
+name: Scheduled Dispatcher
+
+# Started every hour by AWS via the GitHub API (EventBridge Scheduler ->
+# Lambda zonia-staging-test-dispatcher -> workflow_dispatch on main).
+# Starts the workflows listed below for the current hour (Bulgarian time).
+#
+# The dispatched workflows check out zoniadev/automation-testing-framework
+# themselves (FRAMEWORK_REPO_TOKEN), so this job only needs actions: write.
+#
+# Moving over from automation-testing-framework's scheduled-dispatcher.yaml
+# one suite at a time. A suite listed here must be removed from that schedule,
+# or it runs twice.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: scheduled-dispatcher
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          day=$(TZ=Europe/Sofia date +%a)
+          hour=$(TZ=Europe/Sofia date +%H)
+          echo "Now: $day $hour"
+          failed=0
+          while read -r days at workflow; do
+            [[ -z "$days" || "$days" == \#* ]] && continue
+            [ "$at" = "$hour" ] || continue
+            [ "$days" = "daily" ] || [[ ",$days," == *",$day,"* ]] || continue
+            gh workflow run "$workflow" --ref main && echo "Started $workflow" || failed=1
+          done <<'SCHEDULE'
+          # days      hour  workflow
+          daily       19    nightly-restore-detox.yaml
+          SCHEDULE
+          exit $failed
