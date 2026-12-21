@@ -1,0 +1,15 @@
+name: Nightly Current Live Series
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: ./.github/workflows/device-test-runner.yaml
+    with:
+      report_name: nightly-current_live_series
+      device: desktop
+      tags: '@cr_live'
+      environment: staging
+      report_scope: nightly
+    secrets: inherit

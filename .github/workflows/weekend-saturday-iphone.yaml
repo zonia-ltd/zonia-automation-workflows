@@ -1,0 +1,15 @@
+name: Weekend Saturday iPhone
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: ./.github/workflows/device-test-runner.yaml
+    with:
+      report_name: weekend-saturday-iphone
+      device: iphone
+      tags: '@nightly_supplement'
+      environment: staging
+      report_scope: mobile
+    secrets: inherit

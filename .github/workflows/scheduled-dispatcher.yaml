@@ -1,15 +1,7 @@
 name: Scheduled Dispatcher
 
-# Started every hour by AWS via the GitHub API (EventBridge Scheduler ->
-# Lambda zonia-staging-test-dispatcher -> workflow_dispatch on main).
+# Started every hour by AWS via the GitHub API.
 # Starts the workflows listed below for the current hour (Bulgarian time).
-#
-# The dispatched workflows check out zoniadev/automation-testing-framework
-# themselves (FRAMEWORK_REPO_TOKEN), so this job only needs actions: write.
-#
-# Moving over from automation-testing-framework's scheduled-dispatcher.yaml
-# one suite at a time. A suite listed here must be removed from that schedule,
-# or it runs twice.
 
 on:
   workflow_dispatch:
@@ -17,14 +9,9 @@ on:
 permissions:
   actions: write
 
-concurrency:
-  group: scheduled-dispatcher
-  cancel-in-progress: false
-
 jobs:
   dispatch:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -41,6 +28,24 @@ jobs:
             gh workflow run "$workflow" --ref main && echo "Started $workflow" || failed=1
           done <<'SCHEDULE'
           # days      hour  workflow
-          daily       19    nightly-restore-detox.yaml
+          daily       19    01-nightly-restore-detox.yaml
+          daily       20    02-nightly-restore-gut.yaml
+          daily       21    03-nightly-restore-sleep.yaml
+          daily       22    04-nightly-restore-vision.yaml
+          daily       23    05-nightly-ad-evergreen.yaml
+          daily       00    06-nightly-bb-evergreen.yaml
+          daily       01    07-nightly-cr-evergreen.yaml
+          daily       03    09-nightly-is-evergreen.yaml
+          daily       04    10-nightly-km-evergreen.yaml
+          daily       05    11-nightly-lg-evergreen.yaml
+          daily       06    12-nightly-tf-evergreen.yaml
+          daily       07    13-nightly-current_live_series.yaml
+          Sat         04    weekend-video-playback.yaml
+          Sat         09    weekend-saturday-iphone.yaml
+          Sat         11    weekend-saturday-iphone_landscape.yaml
+          Sat         13    weekend-saturday-android.yaml
+          Sun         09    weekend-sunday-android_landscape.yaml
+          Sun         11    weekend-sunday-ipad.yaml
+          Sun         13    weekend-sunday-ipad_landscape.yaml
           SCHEDULE
           exit $failed

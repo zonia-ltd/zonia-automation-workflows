@@ -1,11 +1,11 @@
 name: Nightly Restore Detox (run only)
 
-# Runs the @restore_detox suite from zoniadev/automation-testing-framework
+# Runs the @restore_detox suite from zonia-ltd/automation-testing-framework
 # without publishing anything: no AWS/S3 upload, no Allure report, no commit
 # status, no emails. Pass/fail comes from behave's exit code.
 #
 # Requires the FRAMEWORK_REPO_TOKEN secret: a fine-grained PAT (or GitHub App
-# token) with Contents: read on zoniadev/automation-testing-framework.
+# token) with Contents: read on zonia-ltd/automation-testing-framework.
 #
 # This repo is public, so these logs are visible to anyone. Don't add steps
 # that print secrets or upload test results as artifacts.
@@ -88,7 +88,7 @@ jobs:
               fetch --quiet --no-progress --no-tags origin "$@"
           }
           git init --quiet --initial-branch=work .
-          git remote add origin https://github.com/zoniadev/automation-testing-framework.git
+          git remote add origin https://github.com/zonia-ltd/automation-testing-framework.git
           if [ "$FULL_HISTORY" = "true" ]; then
             fetch '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
             fetch "$FRAMEWORK_REF"

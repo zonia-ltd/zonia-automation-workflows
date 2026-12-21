@@ -1,0 +1,15 @@
+name: Weekend Sunday iPad
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: ./.github/workflows/device-test-runner.yaml
+    with:
+      report_name: weekend-sunday-ipad
+      device: ipad
+      tags: '@nightly_supplement'
+      environment: staging
+      report_scope: mobile
+    secrets: inherit
