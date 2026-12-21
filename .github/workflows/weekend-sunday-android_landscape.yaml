@@ -5,6 +5,11 @@ on:
 
 jobs:
   test:
+    # A called workflow gets no more than its caller grants; the runner needs
+    # id-token: write to log in to AWS (OIDC) for the Allure report upload.
+    permissions:
+      id-token: write
+      contents: read
     uses: ./.github/workflows/device-test-runner.yaml
     with:
       report_name: weekend-sunday-android_landscape
