@@ -1,0 +1,25 @@
+name: Test selector tests
+
+on:
+  push:
+    branches: [main]
+    paths: ['scripts/**', 'tests/**', '.github/workflows/selector-tests.yaml']
+  pull_request:
+    paths: ['scripts/**', 'tests/**', '.github/workflows/selector-tests.yaml']
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install behave==1.2.6 pytest
+      - run: python -m pytest -q tests

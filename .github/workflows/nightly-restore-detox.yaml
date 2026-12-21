@@ -9,6 +9,14 @@ name: Nightly Restore Detox (run only)
 #
 # This repo is public, so these logs are visible to anyone. Don't add steps
 # that print secrets or upload test results as artifacts.
+#
+# selection=changed runs only the scenarios that framework changes since the
+# last successful run can affect (scripts/select_tests.py). Each successful run
+# stores the framework commit it tested in the Actions cache; the next
+# "changed" run diffs against it. The SHA goes inside the cache, never in its
+# key: anyone can list a public repo's cache keys, but not read the contents.
+# GitHub evicts caches unused for 7 days; with no stored commit, or anything the
+# selector can't narrow down, it runs everything.
 
 on:
   workflow_dispatch:
@@ -29,6 +37,18 @@ on:
         description: Behave tags to run
         required: false
         default: '@restore_detox'
+      selection:
+        description: Run all scenarios, or only those affected by framework changes since the last successful run
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - changed
+      base_ref:
+        description: With selection=changed, compare against this framework commit instead of the last successful run's
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -46,13 +66,43 @@ jobs:
       BROWSER: chromium
       ENVIRONMENT: ${{ inputs.environment || 'staging' }}
       TAGS: ${{ inputs.tags || '@restore_detox' }}
+      SELECTION: ${{ inputs.selection || 'all' }}
+      BASE_REF: ${{ inputs.base_ref }}
     steps:
+      # Plain quiet git rather than actions/checkout, which prints the commit it
+      # checks out: the framework repo is private and these logs are public.
+      # The token is sent as a header for each fetch and never saved to .git/config.
       - name: Check out automation-testing-framework
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.FRAMEWORK_REPO_TOKEN }}
+          FRAMEWORK_REF: ${{ inputs.ref || 'master' }}
+          # the selector diffs against an older commit, so it needs history
+          FULL_HISTORY: ${{ inputs.selection == 'changed' }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          fetch() {
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" \
+              fetch --quiet --no-progress --no-tags origin "$@"
+          }
+          git init --quiet --initial-branch=work .
+          git remote add origin https://github.com/zoniadev/automation-testing-framework.git
+          if [ "$FULL_HISTORY" = "true" ]; then
+            fetch '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+            fetch "$FRAMEWORK_REF"
+          else
+            fetch --depth 1 "$FRAMEWORK_REF"
+          fi
+          git checkout --quiet --detach FETCH_HEAD
+          echo "Checked out $FRAMEWORK_REF"
+
+      - name: Check out test selector
         uses: actions/checkout@v4
         with:
-          repository: zoniadev/automation-testing-framework
-          ref: ${{ inputs.ref || 'master' }}
-          token: ${{ secrets.FRAMEWORK_REPO_TOKEN }}
+          path: _selector
+          sparse-checkout: scripts
           persist-credentials: false
 
       - name: Set up Python
@@ -66,18 +116,100 @@ jobs:
           pip install -r requirements.txt
           playwright install --with-deps chromium
 
-      - name: Run tests
+      - name: Prepare run
         shell: bash
         run: |
           set -euo pipefail
           TAGS=$(echo "$TAGS" | tr ' ' ',' | sed 's/,\{2,\}/,/g; s/^,//; s/,$//')
+          # One stored commit per env + tag set: a pass on other tags says nothing about these.
+          KEY=$(printf '%s' "$ENVIRONMENT|$TAGS" | sha256sum | cut -c1-12)
+          {
+            echo "TAGS=$TAGS"
+            echo "LAST_TESTED_KEY=last-tested-$ENVIRONMENT-$KEY"
+            echo "LAST_TESTED_DIR=$RUNNER_TEMP/last-tested"
+            echo "HEAD_SHA=$(git rev-parse HEAD)"
+            echo "SELECTION_FILE=$RUNNER_TEMP/selection.json"
+          } >> "$GITHUB_ENV"
+
+      # Cache keys can't be overwritten, so each run saves under its own key and
+      # the prefix match restores the newest one.
+      - name: Restore last tested commit
+        if: env.SELECTION == 'changed' && env.BASE_REF == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/last-tested
+          key: ${{ env.LAST_TESTED_KEY }}-${{ github.run_id }}
+          restore-keys: ${{ env.LAST_TESTED_KEY }}-
+
+      - name: Find last tested commit
+        if: env.SELECTION == 'changed'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=""
+          if [ -n "$BASE_REF" ]; then
+            BASE="$BASE_REF"
+            echo "Using base_ref input"
+          elif [ -f "$LAST_TESTED_DIR/sha.txt" ]; then
+            BASE=$(tr -d '[:space:]' < "$LAST_TESTED_DIR/sha.txt")
+            if ! [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::warning::Stored commit isn't a SHA; running everything"
+              BASE=""
+            fi
+          else
+            echo "No stored commit (first run, or none in the last 7 days); running everything"
+          fi
+          echo "BASE=$BASE" >> "$GITHUB_ENV"
+
+      - name: Select tests
+        id: select
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$SELECTION" = "changed" ]; then
+            # The selector never fails the job: on any error it answers "all".
+            python -I _selector/scripts/select_tests.py --framework . \
+              --base "$BASE" --head HEAD --tags "$TAGS" \
+              --explain --output "$SELECTION_FILE" \
+              || echo '{"mode": "all", "reason": "selector failed", "locations": []}' > "$SELECTION_FILE"
+          else
+            echo '{"mode": "all", "reason": "selection=all", "locations": []}' > "$SELECTION_FILE"
+          fi
+          echo "mode=$(jq -r .mode "$SELECTION_FILE")" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        if: steps.select.outputs.mode != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCATIONS=()
+          if [ "$(jq -r .mode "$SELECTION_FILE")" = "subset" ]; then
+            mapfile -t LOCATIONS < <(jq -r '.locations[]' "$SELECTION_FILE")
+          fi
           echo "Running tags: $TAGS, device: $DEVICE, env: $ENVIRONMENT, browser: $BROWSER"
+          echo "Selection: $(jq -r '"\(.mode) - \(.reason)"' "$SELECTION_FILE")"
           behave --tags "$TAGS" \
             -D headless=True \
             -D device="$DEVICE" \
             -D browser="$BROWSER" \
-            -D env="$ENVIRONMENT"
+            -D env="$ENVIRONMENT" \
+            "${LOCATIONS[@]}"
 
+      - name: Record tested commit
+        if: success()
+        shell: bash
+        run: |
+          mkdir -p "$LAST_TESTED_DIR"
+          echo "$HEAD_SHA" > "$LAST_TESTED_DIR/sha.txt"
+
+      - name: Save tested commit
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/last-tested
+          key: ${{ env.LAST_TESTED_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # No commit SHAs here: the summary is public.
       - name: Summary
         if: always()
         shell: bash
@@ -86,5 +218,10 @@ jobs:
             echo "### Restore Detox run"
             echo "- Framework ref: \`${{ inputs.ref || 'master' }}\`"
             echo "- Env: \`$ENVIRONMENT\` · Tags: \`$TAGS\`"
+            if [ -f "${SELECTION_FILE:-}" ]; then
+              echo "- Selection: \`$SELECTION\`$([ -n "${BASE:-}" ] && echo " · compared with the last tested commit")"
+              jq -r '"- Scenarios: **\(.mode)** - \(.reason)"' "$SELECTION_FILE"
+              jq -r '(.explain // {}) | to_entries[] | "  - `\(.key)`: \(.value)"' "$SELECTION_FILE"
+            fi
             echo "- Result: **${{ job.status }}**"
           } >> "$GITHUB_STEP_SUMMARY"
